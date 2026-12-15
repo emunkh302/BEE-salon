@@ -224,37 +224,57 @@ export const cancelBooking = async (req: Request, res: Response): Promise<void> 
         return;
     }
 
-    // Refund a paid deposit first. If the refund fails, the booking stays as it is.
-    if (booking.depositStatus === DepositStatus.PAID) {
-        if (!booking.stripePaymentIntentId) {
+    // Cancel an unpaid booking with one atomic update. It does not match if the deposit was
+    // paid at the same moment, or if another request cancelled the booking first.
+    let cancelled = await Booking.findOneAndUpdate(
+        { _id: booking._id, status: { $in: CANCELLABLE_STATUSES }, depositStatus: { $ne: DepositStatus.PAID } },
+        { $set: { status: BookingStatus.CANCELLED } },
+        { new: true }
+    );
+
+    if (!cancelled) {
+        // The deposit is paid (or the booking just changed). Refund it first;
+        // if the refund fails, the booking stays as it is.
+        const current = await Booking.findById(booking._id);
+        if (!current || !CANCELLABLE_STATUSES.includes(current.status)) {
+            res.status(400).json({ message: 'This booking was already cancelled or completed.' });
+            return;
+        }
+        if (!current.stripePaymentIntentId) {
             res.status(400).json({ message: 'This booking has no payment to refund.' });
             return;
         }
         try {
             // The idempotency key makes a retry return the same refund instead of paying twice.
             await stripe.refunds.create(
-                { payment_intent: booking.stripePaymentIntentId },
-                { idempotencyKey: `booking-refund-${String(booking._id)}` }
+                { payment_intent: current.stripePaymentIntentId },
+                { idempotencyKey: `booking-refund-${String(current._id)}` }
             );
         } catch (error) {
             console.error('Stripe refund failed:', error);
             res.status(502).json({ message: 'Could not refund the deposit. The booking was not cancelled.' });
             return;
         }
-        booking.depositStatus = DepositStatus.REFUNDED;
+
+        cancelled = await Booking.findOneAndUpdate(
+            { _id: current._id, status: { $in: CANCELLABLE_STATUSES } },
+            { $set: { status: BookingStatus.CANCELLED, depositStatus: DepositStatus.REFUNDED } },
+            { new: true }
+        );
+        if (!cancelled) {
+            res.status(409).json({ message: 'The booking changed while it was being cancelled. Please check it and try again.' });
+            return;
+        }
     }
 
-    booking.status = BookingStatus.CANCELLED;
-    await booking.save();
-
-    const otherPartyId = isClient ? booking.artist.toString() : booking.client.toString();
+    const otherPartyId = isClient ? cancelled.artist.toString() : cancelled.client.toString();
     req.io?.to(otherPartyId).emit('booking_cancelled', {
-        message: `Booking #${String(booking._id)} has been cancelled.`,
-        booking
+        message: `Booking #${String(cancelled._id)} has been cancelled.`,
+        booking: cancelled
     });
 
     res.status(200).json({
         message: 'Booking cancelled successfully.',
-        data: booking
+        data: cancelled
     });
 };
