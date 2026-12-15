@@ -55,6 +55,11 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         return;
     }
 
+    if (!mongoose.isValidObjectId(serviceId)) {
+        res.status(400).json({ message: 'Invalid service ID.' });
+        return;
+    }
+
     const service: IService | null = await Service.findById(serviceId);
     if (!service) {
         res.status(404).json({ message: 'Service not found.' });
@@ -70,6 +75,43 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     // The artist must still be offering this service
     if (!service.isActive) {
         res.status(400).json({ message: 'This service is not active.' });
+        return;
+    }
+
+    // The artist must not already be booked at this time. A booking takes service.duration minutes,
+    // and bookings have no stored end time, so join the service to get its duration.
+    const newEnd = new Date(bookingDate.getTime() + service.duration * 60 * 1000);
+    const conflicts = await Booking.aggregate([
+        {
+            $match: {
+                artist: artist._id,
+                status: { $in: [BookingStatus.PENDING, BookingStatus.CONFIRMED] },
+                bookingTime: { $lt: newEnd },
+            },
+        },
+        {
+            $lookup: {
+                from: 'services',
+                localField: 'service',
+                foreignField: '_id',
+                as: 'serviceDoc',
+            },
+        },
+        { $unwind: '$serviceDoc' },
+        {
+            $match: {
+                $expr: {
+                    $gt: [
+                        { $add: ['$bookingTime', { $multiply: ['$serviceDoc.duration', 60000] }] },
+                        bookingDate,
+                    ],
+                },
+            },
+        },
+        { $limit: 1 },
+    ]);
+    if (conflicts.length > 0) {
+        res.status(409).json({ message: 'The artist is already booked at that time.' });
         return;
     }
 
