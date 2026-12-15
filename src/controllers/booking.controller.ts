@@ -224,6 +224,26 @@ export const cancelBooking = async (req: Request, res: Response): Promise<void> 
         return;
     }
 
+    // Refund a paid deposit first. If the refund fails, the booking stays as it is.
+    if (booking.depositStatus === DepositStatus.PAID) {
+        if (!booking.stripePaymentIntentId) {
+            res.status(400).json({ message: 'This booking has no payment to refund.' });
+            return;
+        }
+        try {
+            // The idempotency key makes a retry return the same refund instead of paying twice.
+            await stripe.refunds.create(
+                { payment_intent: booking.stripePaymentIntentId },
+                { idempotencyKey: `booking-refund-${String(booking._id)}` }
+            );
+        } catch (error) {
+            console.error('Stripe refund failed:', error);
+            res.status(502).json({ message: 'Could not refund the deposit. The booking was not cancelled.' });
+            return;
+        }
+        booking.depositStatus = DepositStatus.REFUNDED;
+    }
+
     booking.status = BookingStatus.CANCELLED;
     await booking.save();
 
