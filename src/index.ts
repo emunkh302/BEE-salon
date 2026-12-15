@@ -1,4 +1,5 @@
 import express, { Application, Request, Response, NextFunction } from 'express';
+import { mkdirSync } from 'fs';
 import dotenv from 'dotenv';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
@@ -59,6 +60,8 @@ app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
 
 const startServer = async () => {
     try {
+        // uploads/ is not tracked in git, so create it when the server starts
+        mkdirSync('uploads', { recursive: true });
         await connectDB();
         httpServer.listen(port, () => {
             console.log(`Server is running on http://localhost:${port}`);

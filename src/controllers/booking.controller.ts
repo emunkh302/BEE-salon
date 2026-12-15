@@ -125,7 +125,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     }
 
     // Fast check before the payment is created. The same check runs again inside the booking transaction.
-    if (await hasOverlappingBooking(artist._id as mongoose.Types.ObjectId, bookingDate, service.duration)) {
+    if (await hasOverlappingBooking(artist._id, bookingDate, service.duration)) {
         res.status(409).json({ message: 'The artist is already booked at that time.' });
         return;
     }
@@ -162,7 +162,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
                 { session }
             );
 
-            if (await hasOverlappingBooking(artist._id as mongoose.Types.ObjectId, bookingDate, service.duration, session)) {
+            if (await hasOverlappingBooking(artist._id, bookingDate, service.duration, session)) {
                 throw new BookingSlotTakenError();
             }
 
