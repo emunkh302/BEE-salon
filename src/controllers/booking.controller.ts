@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import Booking, { BookingStatus } from '../models/Booking.model';
+import Booking, { BookingStatus, DepositStatus } from '../models/Booking.model';
 import Service, { IService } from '../models/Service.model';
 import { UserRole } from '../config/roles';
 import Stripe from 'stripe';
@@ -26,9 +26,31 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         return;
     }
 
+    const bookingDate = new Date(bookingTime);
+    if (isNaN(bookingDate.getTime())) {
+        res.status(400).json({ message: 'Booking time is not a valid date.' });
+        return;
+    }
+    if (bookingDate.getTime() <= Date.now()) {
+        res.status(400).json({ message: 'Booking time must be in the future.' });
+        return;
+    }
+
     const service: IService | null = await Service.findById(serviceId);
     if (!service) {
         res.status(404).json({ message: 'Service not found.' });
+        return;
+    }
+
+    // The service must belong to the artist given in the request
+    if (service.artist.toString() !== String(artistId)) {
+        res.status(400).json({ message: 'This service does not belong to the given artist.' });
+        return;
+    }
+
+    // The artist must still be offering this service
+    if (!service.isActive) {
+        res.status(400).json({ message: 'This service is not active.' });
         return;
     }
 
@@ -56,7 +78,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         artist: artistId,
         service: serviceId,
         location,
-        bookingTime,
+        bookingTime: bookingDate,
         depositAmount,
         totalAmount,
         notes,
@@ -126,6 +148,15 @@ export const updateBookingStatus = async (req: Request, res: Response): Promise<
     const nextStatuses = ARTIST_TRANSITIONS[booking.status] || [];
     if (!status || !nextStatuses.includes(status)) {
         res.status(400).json({ message: `Cannot change booking status from '${booking.status}' to '${status}'.` });
+        return;
+    }
+
+    // Confirm or complete is allowed only after the deposit is paid
+    if (
+        (status === BookingStatus.CONFIRMED || status === BookingStatus.COMPLETED) &&
+        booking.depositStatus !== DepositStatus.PAID
+    ) {
+        res.status(400).json({ message: 'The deposit must be paid before the booking can be confirmed or completed.' });
         return;
     }
 
