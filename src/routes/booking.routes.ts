@@ -28,7 +28,7 @@ router.post('/', authorize(UserRole.CLIENT), asyncHandler(createBooking));
 
 // Route for either a client or an artist to view their own bookings
 // GET /api/bookings/my-bookings
-router.get('/my-bookings', asyncHandler(getMyBookings));
+router.get('/my-bookings', authorize(UserRole.CLIENT, UserRole.ARTIST), asyncHandler(getMyBookings));
 
 // Route for an artist to update a booking's status (e.g., to 'Confirmed' or 'Completed')
 // PUT /api/bookings/:id/status

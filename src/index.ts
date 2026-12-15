@@ -21,16 +21,19 @@ const httpServer = createServer(app);
 const io = new Server(httpServer, { cors: { origin: "*", methods: ["GET", "POST"] } });
 const port: number = parseInt(process.env.PORT as string, 10) || 8888;
 
-// Webhook Route
+// Attach the Socket.IO server to each request.
+// This must come before the webhook route so req.io is set there too.
+app.use((req: Request, res: Response, next: NextFunction) => {
+    req.io = io;
+    next();
+});
+
+// Webhook Route (before express.json() so the raw body is kept for signature checks)
 app.use('/api/webhooks/stripe', express.raw({ type: 'application/json' }), webhookRoutes);
 
 // Core Middleware
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
-app.use((req: Request, res: Response, next: NextFunction) => {
-    (req as any).io = io;
-    next();
-});
 
 // --- API Routes ---
 app.use('/api/auth', authRoutes);

@@ -1,10 +1,21 @@
 import { Request, Response } from 'express';
-import Booking from '../models/Booking.model';
+import Booking, { BookingStatus } from '../models/Booking.model';
 import Service, { IService } from '../models/Service.model';
+import { UserRole } from '../config/roles';
 import Stripe from 'stripe';
 import mongoose from 'mongoose';
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
+
+// Statuses an artist can move a booking to, keyed by the current status.
+// Completed and Cancelled are final.
+const ARTIST_TRANSITIONS: Partial<Record<BookingStatus, BookingStatus[]>> = {
+    [BookingStatus.PENDING]: [BookingStatus.CONFIRMED, BookingStatus.CANCELLED],
+    [BookingStatus.CONFIRMED]: [BookingStatus.COMPLETED, BookingStatus.CANCELLED],
+};
+
+// Statuses a booking can still be cancelled from (by the client or the artist).
+const CANCELLABLE_STATUSES: BookingStatus[] = [BookingStatus.PENDING, BookingStatus.CONFIRMED];
 
 export const createBooking = async (req: Request, res: Response): Promise<void> => {
     const { artistId, serviceId, location, bookingTime, notes } = req.body;
@@ -65,6 +76,115 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
 };
 
 
-export const getMyBookings = async (req: Request, res: Response): Promise<void> => { /* ... */ };
-export const updateBookingStatus = async (req: Request, res: Response): Promise<void> => { /* ... */ };
-export const cancelBooking = async (req: Request, res: Response): Promise<void> => { /* ... */ };
+// @desc    Get the bookings of the logged-in client or artist
+// @route   GET /api/bookings/my-bookings
+// @access  Private (Client or Artist)
+export const getMyBookings = async (req: Request, res: Response): Promise<void> => {
+    const user = req.user!;
+    const filter = user.role === UserRole.ARTIST
+        ? { artist: user._id }
+        : { client: user._id };
+
+    const bookings = await Booking.find(filter)
+        .populate('service', 'name category price duration isActive')
+        .populate('client', 'firstName lastName profileImage')
+        .populate('artist', 'firstName lastName profileImage')
+        .sort({ bookingTime: -1 });
+
+    res.status(200).json({
+        count: bookings.length,
+        data: bookings
+    });
+};
+
+// @desc    Update the status of a booking (artist only)
+// @route   PUT /api/bookings/:id/status
+// @access  Private/Artist
+// Allowed transitions: Pending -> Confirmed | Cancelled, Confirmed -> Completed | Cancelled
+export const updateBookingStatus = async (req: Request, res: Response): Promise<void> => {
+    const { status } = req.body;
+    const bookingId = req.params.id;
+
+    if (!mongoose.isValidObjectId(bookingId)) {
+        res.status(400).json({ message: 'Invalid booking ID.' });
+        return;
+    }
+
+    const booking = await Booking.findById(bookingId);
+    if (!booking) {
+        res.status(404).json({ message: 'Booking not found.' });
+        return;
+    }
+
+    // Only the artist of this booking can change its status
+    if (booking.artist.toString() !== String(req.user!._id)) {
+        res.status(403).json({ message: 'You are not authorized to update this booking.' });
+        return;
+    }
+
+    // The new status must be an allowed next step from the current status
+    const nextStatuses = ARTIST_TRANSITIONS[booking.status] || [];
+    if (!status || !nextStatuses.includes(status)) {
+        res.status(400).json({ message: `Cannot change booking status from '${booking.status}' to '${status}'.` });
+        return;
+    }
+
+    booking.status = status;
+    await booking.save();
+
+    req.io?.to(booking.client.toString()).emit('booking_status_updated', {
+        message: `Your booking #${String(booking._id)} is now '${status}'.`,
+        booking
+    });
+
+    res.status(200).json({
+        message: `Booking status updated to '${status}'.`,
+        data: booking
+    });
+};
+
+// @desc    Cancel a booking (client or artist of the booking)
+// @route   PUT /api/bookings/:id/cancel
+// @access  Private (Client or Artist)
+export const cancelBooking = async (req: Request, res: Response): Promise<void> => {
+    const bookingId = req.params.id;
+    const userId = String(req.user!._id);
+
+    if (!mongoose.isValidObjectId(bookingId)) {
+        res.status(400).json({ message: 'Invalid booking ID.' });
+        return;
+    }
+
+    const booking = await Booking.findById(bookingId);
+    if (!booking) {
+        res.status(404).json({ message: 'Booking not found.' });
+        return;
+    }
+
+    // Only the client or the artist of this booking can cancel it
+    const isClient = booking.client.toString() === userId;
+    const isArtist = booking.artist.toString() === userId;
+    if (!isClient && !isArtist) {
+        res.status(403).json({ message: 'You are not authorized to cancel this booking.' });
+        return;
+    }
+
+    if (!CANCELLABLE_STATUSES.includes(booking.status)) {
+        res.status(400).json({ message: `A booking with status '${booking.status}' cannot be cancelled.` });
+        return;
+    }
+
+    booking.status = BookingStatus.CANCELLED;
+    await booking.save();
+
+    const otherPartyId = isClient ? booking.artist.toString() : booking.client.toString();
+    req.io?.to(otherPartyId).emit('booking_cancelled', {
+        message: `Booking #${String(booking._id)} has been cancelled.`,
+        booking
+    });
+
+    res.status(200).json({
+        message: 'Booking cancelled successfully.',
+        data: booking
+    });
+};
