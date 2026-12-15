@@ -117,18 +117,20 @@ export class AuthService {
     public async loginUser(loginData: ILoginData): Promise<ILoginResponse> {
         const { email, password_from_user } = loginData;
         const user: IUser | null = await User.findOne({ email: email.toLowerCase() }).select('+passwordHash');
-        if (!user || !user.isActive) {
-            throw new Error('Invalid credentials or account deactivated.');
+        // Check the password before anything else, and use one neutral error for a wrong
+        // email or password so the account status is not revealed.
+        const isPasswordCorrect = user ? await user.comparePassword(password_from_user) : false;
+        if (!user || !isPasswordCorrect) {
+            throw new Error('Invalid credentials.');
+        }
+        if (!user.isActive) {
+            throw new Error('User account is deactivated.');
         }
         if (user.role === UserRole.ARTIST) {
             const artistProfile = await ArtistProfile.findOne({ user: user._id });
             if (!artistProfile || artistProfile.status !== ArtistStatus.APPROVED) {
                  throw new Error('Artist account is not yet approved.');
             }
-        }
-        const isPasswordCorrect = await user.comparePassword(password_from_user);
-        if (!isPasswordCorrect) {
-            throw new Error('Invalid credentials or account deactivated.');
         }
         const tokenPayload = { id: (user._id as mongoose.Types.ObjectId).toString(), role: user.role };
         const secret = process.env.JWT_SECRET;
