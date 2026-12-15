@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import Booking, { BookingStatus, DepositStatus } from '../models/Booking.model';
+import Booking, { BookingStatus, DepositStatus, IBooking } from '../models/Booking.model';
 import Service, { IService } from '../models/Service.model';
 import User from '../models/User.model';
 import ArtistProfile, { ArtistStatus } from '../models/ArtistProfile.model';
@@ -18,6 +18,52 @@ const ARTIST_TRANSITIONS: Partial<Record<BookingStatus, BookingStatus[]>> = {
 
 // Statuses a booking can still be cancelled from (by the client or the artist).
 const CANCELLABLE_STATUSES: BookingStatus[] = [BookingStatus.PENDING, BookingStatus.CONFIRMED];
+
+// Thrown inside the booking transaction when the artist already has a booking at this time.
+class BookingSlotTakenError extends Error {}
+
+// Returns true if the artist has a Pending or Confirmed booking that overlaps the time slot.
+// Bookings have no stored end time, so join the service to get its duration.
+const hasOverlappingBooking = async (
+    artistId: mongoose.Types.ObjectId,
+    start: Date,
+    durationMinutes: number,
+    session?: mongoose.ClientSession
+): Promise<boolean> => {
+    const end = new Date(start.getTime() + durationMinutes * 60 * 1000);
+    const aggregate = Booking.aggregate([
+        {
+            $match: {
+                artist: artistId,
+                status: { $in: [BookingStatus.PENDING, BookingStatus.CONFIRMED] },
+                bookingTime: { $lt: end },
+            },
+        },
+        {
+            $lookup: {
+                from: 'services',
+                localField: 'service',
+                foreignField: '_id',
+                as: 'serviceDoc',
+            },
+        },
+        { $unwind: '$serviceDoc' },
+        {
+            $match: {
+                $expr: {
+                    $gt: [
+                        { $add: ['$bookingTime', { $multiply: ['$serviceDoc.duration', 60000] }] },
+                        start,
+                    ],
+                },
+            },
+        },
+        { $limit: 1 },
+    ]);
+    if (session) aggregate.session(session);
+    const conflicts = await aggregate;
+    return conflicts.length > 0;
+};
 
 export const createBooking = async (req: Request, res: Response): Promise<void> => {
     const { artistId, serviceId, location, bookingTime, notes } = req.body;
@@ -78,39 +124,8 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         return;
     }
 
-    // The artist must not already be booked at this time. A booking takes service.duration minutes,
-    // and bookings have no stored end time, so join the service to get its duration.
-    const newEnd = new Date(bookingDate.getTime() + service.duration * 60 * 1000);
-    const conflicts = await Booking.aggregate([
-        {
-            $match: {
-                artist: artist._id,
-                status: { $in: [BookingStatus.PENDING, BookingStatus.CONFIRMED] },
-                bookingTime: { $lt: newEnd },
-            },
-        },
-        {
-            $lookup: {
-                from: 'services',
-                localField: 'service',
-                foreignField: '_id',
-                as: 'serviceDoc',
-            },
-        },
-        { $unwind: '$serviceDoc' },
-        {
-            $match: {
-                $expr: {
-                    $gt: [
-                        { $add: ['$bookingTime', { $multiply: ['$serviceDoc.duration', 60000] }] },
-                        bookingDate,
-                    ],
-                },
-            },
-        },
-        { $limit: 1 },
-    ]);
-    if (conflicts.length > 0) {
+    // Fast check before the payment is created. The same check runs again inside the booking transaction.
+    if (await hasOverlappingBooking(artist._id as mongoose.Types.ObjectId, bookingDate, service.duration)) {
         res.status(409).json({ message: 'The artist is already booked at that time.' });
         return;
     }
@@ -133,18 +148,48 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
         },
     });
 
-    // Create the booking in our database
-    const newBooking = await Booking.create({
-        client: clientId,
-        artist: artistId,
-        service: serviceId,
-        location,
-        bookingTime: bookingDate,
-        depositAmount,
-        totalAmount,
-        notes,
-        stripePaymentIntentId: paymentIntent.id,
-    });
+    // Check the slot and insert the booking in one transaction.
+    // Each transaction first updates the artist profile document, so two requests for the same
+    // artist write the same document. MongoDB aborts one with a write conflict and retries it;
+    // the retried overlap check then sees the new booking.
+    const session = await mongoose.startSession();
+    let newBooking: IBooking;
+    try {
+        newBooking = await session.withTransaction(async () => {
+            await ArtistProfile.updateOne(
+                { _id: artistProfile._id },
+                { $inc: { bookingRevision: 1 } },
+                { session }
+            );
+
+            if (await hasOverlappingBooking(artist._id as mongoose.Types.ObjectId, bookingDate, service.duration, session)) {
+                throw new BookingSlotTakenError();
+            }
+
+            const created = await Booking.create([{
+                client: clientId,
+                artist: artistId,
+                service: serviceId,
+                location,
+                bookingTime: bookingDate,
+                depositAmount,
+                totalAmount,
+                notes,
+                stripePaymentIntentId: paymentIntent.id,
+            }], { session });
+            return created[0];
+        });
+    } catch (error) {
+        if (error instanceof BookingSlotTakenError) {
+            // The slot was taken while the payment was being created. Cancel the unused payment.
+            await stripe.paymentIntents.cancel(paymentIntent.id).catch(() => undefined);
+            res.status(409).json({ message: 'The artist is already booked at that time.' });
+            return;
+        }
+        throw error;
+    } finally {
+        await session.endSession();
+    }
 
     req.io?.to(artistId.toString()).emit('new_booking_request', {
         message: `You have a new booking request from ${req.user!.firstName}`,
