@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
 import Booking, { BookingStatus, DepositStatus } from '../models/Booking.model';
 import Service, { IService } from '../models/Service.model';
+import User from '../models/User.model';
+import ArtistProfile, { ArtistStatus } from '../models/ArtistProfile.model';
 import { UserRole } from '../config/roles';
 import Stripe from 'stripe';
 import mongoose from 'mongoose';
@@ -33,6 +35,23 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     }
     if (bookingDate.getTime() <= Date.now()) {
         res.status(400).json({ message: 'Booking time must be in the future.' });
+        return;
+    }
+
+    if (!mongoose.isValidObjectId(artistId)) {
+        res.status(400).json({ message: 'Invalid artist ID.' });
+        return;
+    }
+
+    // The artist must exist and be an active, approved artist
+    const artist = await User.findById(artistId);
+    if (!artist || artist.role !== UserRole.ARTIST || !artist.isActive) {
+        res.status(404).json({ message: 'Artist not found.' });
+        return;
+    }
+    const artistProfile = await ArtistProfile.findOne({ user: artist._id });
+    if (!artistProfile || artistProfile.status !== ArtistStatus.APPROVED) {
+        res.status(400).json({ message: 'Artist is not approved.' });
         return;
     }
 
