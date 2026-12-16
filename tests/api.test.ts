@@ -34,16 +34,22 @@ let appModule: any;
 let artistA: any;
 let artistB: any;
 let artistC: any;
+let artistD: any;
+let admin: any;
+let artistAAccountId = '';
 let client1: any;
 let client2: any;
 let serviceA: any;
 let serviceInactive: any;
 let serviceB: any;
 let serviceC: any;
+let serviceD: any;
 let clientToken = '';
 let client2Token = '';
 let artistAToken = '';
 let artistBToken = '';
+let artistDToken = '';
+let adminToken = '';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -165,6 +171,8 @@ describe('Backend API', () => {
         process.env.PORT = String(PORT);
         process.env.STRIPE_SECRET_KEY = STRIPE_KEY;
         process.env.STRIPE_WEBHOOK_SECRET = WEBHOOK_SECRET;
+        process.env.STRIPE_CONNECT_RETURN_URL = 'https://app.test/artist/connect/return';
+        process.env.STRIPE_CONNECT_REFRESH_URL = 'https://app.test/artist/connect/refresh';
 
         appModule = require('../src/index');
 
@@ -199,11 +207,20 @@ describe('Backend API', () => {
         artistA = await mkUser('artista', UserRole.ARTIST);
         artistB = await mkUser('artistb', UserRole.ARTIST);
         artistC = await mkUser('artistc', UserRole.ARTIST);
+        artistD = await mkUser('artistd', UserRole.ARTIST);
+        admin = await mkUser('admin1', UserRole.ADMIN);
         await mkUser('disabled1', UserRole.CLIENT, false);
 
-        await new ArtistProfile({ user: artistA._id, status: ArtistStatus.APPROVED, experienceYears: 3 }).save();
+        artistAAccountId = fake.createAccount(true).id;
+        await new ArtistProfile({
+            user: artistA._id,
+            status: ArtistStatus.APPROVED,
+            experienceYears: 3,
+            stripeAccountId: artistAAccountId,
+        }).save();
         await new ArtistProfile({ user: artistB._id, status: ArtistStatus.APPROVED, experienceYears: 2 }).save();
         await new ArtistProfile({ user: artistC._id, status: ArtistStatus.PENDING, experienceYears: 1 }).save();
+        await new ArtistProfile({ user: artistD._id, status: ArtistStatus.APPROVED, experienceYears: 4 }).save();
 
         const mkService = (artist: any, name: string, isActive: boolean) => Service.create({
             artist: artist._id,
@@ -218,11 +235,14 @@ describe('Backend API', () => {
         serviceInactive = await mkService(artistA, 'Old Service', false);
         serviceB = await mkService(artistB, 'Other Artist Service', true);
         serviceC = await mkService(artistC, 'Pending Artist Service', true);
+        serviceD = await mkService(artistD, 'Connect Service', true);
 
         clientToken = await login('client1@test.local');
         client2Token = await login('client2@test.local');
         artistAToken = await login('artista@test.local');
         artistBToken = await login('artistb@test.local');
+        artistDToken = await login('artistd@test.local');
+        adminToken = await login('admin1@test.local');
     });
 
     after(async () => {
@@ -526,6 +546,191 @@ describe('Backend API', () => {
             assert.equal(retried.data.data.status, 'Cancelled');
             assert.equal(retried.data.data.depositStatus, 'Refunded');
             assert.equal((await refundsFor(booking.stripePaymentIntentId)).length, 1);
+        });
+    });
+
+    describe('Stripe Connect onboarding', () => {
+        it('lets an approved artist connect a payout account and gates payouts until Stripe enables them', async () => {
+            const before = await request('GET', '/api/artists/connect/status', artistDToken);
+            assert.equal(before.status, 200, JSON.stringify(before.data));
+            assert.equal(before.data.connected, false);
+
+            const clientTry = await request('POST', '/api/artists/connect/onboard', clientToken);
+            assert.equal(clientTry.status, 403);
+
+            const onboard = await request('POST', '/api/artists/connect/onboard', artistDToken);
+            assert.equal(onboard.status, 200, JSON.stringify(onboard.data));
+            assert.match(String(onboard.data.url), /^https:\/\/connect\.stripe\.test\//);
+
+            const profile = await ArtistProfile.findOne({ user: artistD._id });
+            assert.match(String(profile.stripeAccountId), /^acct_fake_/);
+
+            // A second call reuses the same account and only makes a new link.
+            const again = await request('POST', '/api/artists/connect/onboard', artistDToken);
+            assert.equal(again.status, 200, JSON.stringify(again.data));
+            const profileAgain = await ArtistProfile.findOne({ user: artistD._id });
+            assert.equal(profileAgain.stripeAccountId, profile.stripeAccountId);
+
+            const status = await request('GET', '/api/artists/connect/status', artistDToken);
+            assert.equal(status.status, 200, JSON.stringify(status.data));
+            assert.equal(status.data.connected, true);
+            assert.equal(status.data.payoutsEnabled, false);
+
+            // Complete a booking before Stripe enables payouts. The payout must stay Pending.
+            const created = await request('POST', '/api/bookings', clientToken, bookingBody({
+                artistId: String(artistD._id),
+                serviceId: String(serviceD._id),
+                bookingTime: bookingSlot(380),
+            }));
+            assert.equal(created.status, 201, JSON.stringify(created.data));
+            const booking = created.data.booking;
+
+            const pi = await payCard(booking.stripePaymentIntentId);
+            assert.equal((await sendWebhook(pi)).status, 200);
+            const confirmed = await request('PUT', `/api/bookings/${booking._id}/status`, artistDToken, { status: 'Confirmed' });
+            assert.equal(confirmed.status, 200, JSON.stringify(confirmed.data));
+
+            const completed = await request('PUT', `/api/bookings/${booking._id}/status`, artistDToken, { status: 'Completed' });
+            assert.equal(completed.status, 200, JSON.stringify(completed.data));
+            assert.equal(completed.data.data.payoutStatus, 'Pending');
+            assert.match(String(completed.data.data.payoutError), /not ready|connect/i);
+
+            // The account exists but Stripe has not enabled payouts yet. A retry is a 400, not a 502.
+            const notReady = await request('POST', `/api/admin/bookings/${booking._id}/payout`, adminToken);
+            assert.equal(notReady.status, 400, JSON.stringify(notReady.data));
+            assert.match(notReady.data.message, /not ready/i);
+
+            // Stripe enables payouts after the artist finishes onboarding.
+            fake.enablePayouts(profile.stripeAccountId);
+
+            const after = await request('GET', '/api/artists/connect/status', artistDToken);
+            assert.equal(after.status, 200, JSON.stringify(after.data));
+            assert.equal(after.data.payoutsEnabled, true);
+
+            const payout = await request('POST', `/api/admin/bookings/${booking._id}/payout`, adminToken);
+            assert.equal(payout.status, 200, JSON.stringify(payout.data));
+            assert.equal(payout.data.data.payoutStatus, 'Paid');
+
+            const transfer = fake.stats.transfers.find((t) => t.metadata && t.metadata.bookingId === booking._id);
+            assert.ok(transfer, 'no transfer was sent to the artist');
+            assert.equal(transfer.destination, profile.stripeAccountId);
+        });
+    });
+
+    describe('balance charge and artist payout', () => {
+        it('charges the remaining 80% at completion and transfers the total to the artist', async () => {
+            const created = await request('POST', '/api/bookings', clientToken, bookingBody({ bookingTime: bookingSlot(320) }));
+            assert.equal(created.status, 201, JSON.stringify(created.data));
+            const booking = created.data.booking;
+            assert.equal(booking.balanceAmount, 4000);
+
+            const depositPi = await stripe.paymentIntents.retrieve(booking.stripePaymentIntentId);
+            assert.match(String(depositPi.customer), /^cus_/);
+            assert.equal(depositPi.setup_future_usage, 'off_session');
+
+            const pi = await payCard(booking.stripePaymentIntentId);
+            assert.equal((await sendWebhook(pi)).status, 200);
+
+            const confirmed = await request('PUT', `/api/bookings/${booking._id}/status`, artistAToken, { status: 'Confirmed' });
+            assert.equal(confirmed.status, 200, JSON.stringify(confirmed.data));
+
+            const completed = await request('PUT', `/api/bookings/${booking._id}/status`, artistAToken, { status: 'Completed' });
+            assert.equal(completed.status, 200, JSON.stringify(completed.data));
+            assert.equal(completed.data.data.status, 'Completed');
+            assert.equal(completed.data.data.balanceStatus, 'Paid');
+            assert.equal(completed.data.data.payoutStatus, 'Paid');
+            assert.match(String(completed.data.data.payoutTransferId), /^tr_/);
+
+            const balancePi = await stripe.paymentIntents.retrieve(completed.data.data.balancePaymentIntentId);
+            assert.equal(balancePi.amount, 4000);
+            assert.equal(balancePi.status, 'succeeded');
+
+            const transfer = fake.stats.transfers.find((t) => t.metadata && t.metadata.bookingId === booking._id);
+            assert.ok(transfer, 'no transfer was sent to the artist');
+            assert.equal(transfer.amount, 5000);
+            assert.equal(transfer.destination, artistAAccountId);
+
+            const cancelPaid = await request('PUT', `/api/bookings/${booking._id}/cancel`, clientToken);
+            assert.equal(cancelPaid.status, 400);
+            assert.match(cancelPaid.data.message, /cannot be cancelled/i);
+
+            // A booking paid in full cannot be cancelled even if its status is still Confirmed.
+            await Booking.updateOne({ _id: booking._id }, { $set: { status: 'Confirmed' } });
+            const cancelPaidConfirmed = await request('PUT', `/api/bookings/${booking._id}/cancel`, clientToken);
+            assert.equal(cancelPaidConfirmed.status, 400);
+            assert.match(cancelPaidConfirmed.data.message, /paid in full/i);
+        });
+
+        it('keeps the booking Confirmed when the off-session charge fails, then the client pays the balance', async () => {
+            const created = await request('POST', '/api/bookings', clientToken, bookingBody({ bookingTime: bookingSlot(340) }));
+            assert.equal(created.status, 201, JSON.stringify(created.data));
+            const booking = created.data.booking;
+
+            const pi = await payCard(booking.stripePaymentIntentId);
+            assert.equal((await sendWebhook(pi)).status, 200);
+            const confirmed = await request('PUT', `/api/bookings/${booking._id}/status`, artistAToken, { status: 'Confirmed' });
+            assert.equal(confirmed.status, 200, JSON.stringify(confirmed.data));
+
+            fake.failNextOffSessionCharges(1);
+            const failed = await request('PUT', `/api/bookings/${booking._id}/status`, artistAToken, { status: 'Completed' });
+            assert.equal(failed.status, 402, JSON.stringify(failed.data));
+            assert.match(failed.data.message, /declined/i);
+
+            let current = await getBooking(clientToken, booking._id);
+            assert.equal(current.status, 'Confirmed');
+            assert.equal(current.balanceStatus, 'Pending');
+
+            const pay = await request('POST', `/api/bookings/${booking._id}/pay-balance`, clientToken);
+            assert.equal(pay.status, 200, JSON.stringify(pay.data));
+            assert.ok(String(pay.data.paymentIntentClientSecret).length > 0);
+
+            const balancePiId = String(pay.data.paymentIntentClientSecret).split('_secret_')[0];
+            const balancePi = await stripe.paymentIntents.confirm(balancePiId, { payment_method: 'pm_card_visa' });
+            assert.equal(balancePi.status, 'succeeded');
+            assert.equal((await sendWebhook(balancePi)).status, 200);
+
+            current = await getBooking(clientToken, booking._id);
+            assert.equal(current.status, 'Completed');
+            assert.equal(current.balanceStatus, 'Paid');
+            assert.equal(current.payoutStatus, 'Paid');
+        });
+
+        it('leaves the payout pending without a connected account and lets an admin pay it', async () => {
+            const created = await request('POST', '/api/bookings', clientToken, bookingBody({
+                artistId: String(artistB._id),
+                serviceId: String(serviceB._id),
+                bookingTime: bookingSlot(360),
+            }));
+            assert.equal(created.status, 201, JSON.stringify(created.data));
+            const booking = created.data.booking;
+
+            const pi = await payCard(booking.stripePaymentIntentId);
+            assert.equal((await sendWebhook(pi)).status, 200);
+            const confirmed = await request('PUT', `/api/bookings/${booking._id}/status`, artistBToken, { status: 'Confirmed' });
+            assert.equal(confirmed.status, 200, JSON.stringify(confirmed.data));
+
+            const completed = await request('PUT', `/api/bookings/${booking._id}/status`, artistBToken, { status: 'Completed' });
+            assert.equal(completed.status, 200, JSON.stringify(completed.data));
+            assert.equal(completed.data.data.balanceStatus, 'Paid');
+            assert.equal(completed.data.data.payoutStatus, 'Pending');
+
+            const pending = await request('GET', '/api/admin/payouts/pending', adminToken);
+            assert.equal(pending.status, 200, JSON.stringify(pending.data));
+            assert.ok(pending.data.data.some((x: any) => x._id === booking._id), 'pending payout is not listed');
+
+            const onboard = await request('POST', '/api/artists/connect/onboard', artistBToken);
+            assert.equal(onboard.status, 200, JSON.stringify(onboard.data));
+            const profileB = await ArtistProfile.findOne({ user: artistB._id });
+            fake.enablePayouts(profileB.stripeAccountId);
+
+            const payout = await request('POST', `/api/admin/bookings/${booking._id}/payout`, adminToken);
+            assert.equal(payout.status, 200, JSON.stringify(payout.data));
+            assert.equal(payout.data.data.payoutStatus, 'Paid');
+
+            const transfer = fake.stats.transfers.find((t) => t.metadata && t.metadata.bookingId === booking._id);
+            assert.ok(transfer, 'no transfer was sent to the artist');
+            assert.equal(transfer.destination, profileB.stripeAccountId);
+            assert.equal(transfer.amount, 5000);
         });
     });
 

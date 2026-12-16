@@ -4,7 +4,8 @@ import {
     createBooking, 
     getMyBookings, 
     updateBookingStatus, 
-    cancelBooking 
+    cancelBooking,
+    payBalance
 } from '../controllers/booking.controller';
 import { protect, authorize } from '../middleware/auth.middleware';
 import { UserRole } from '../config/roles';
@@ -33,6 +34,10 @@ router.get('/my-bookings', authorize(UserRole.CLIENT, UserRole.ARTIST), asyncHan
 // Route for an artist to update a booking's status (e.g., to 'Confirmed' or 'Completed')
 // PUT /api/bookings/:id/status
 router.put('/:id/status', authorize(UserRole.ARTIST), asyncHandler(updateBookingStatus));
+
+// Route for the client to pay the remaining balance
+// POST /api/bookings/:id/pay-balance
+router.post('/:id/pay-balance', authorize(UserRole.CLIENT), asyncHandler(payBalance));
 
 // Route for either the client or the artist to cancel a booking
 // PUT /api/bookings/:id/cancel

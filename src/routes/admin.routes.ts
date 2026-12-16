@@ -1,5 +1,10 @@
 import { Router } from 'express';
-import { getPendingArtists, updateArtistStatus } from '../controllers/admin.controller';
+import {
+    getPendingArtists,
+    updateArtistStatus,
+    payBookingPayout,
+    getPendingPayouts
+} from '../controllers/admin.controller';
 import { protect, authorize } from '../middleware/auth.middleware';
 import { UserRole } from '../config/roles';
 
@@ -17,5 +22,7 @@ router.use(protect, authorize(UserRole.ADMIN));
 // Define the admin-specific routes
 router.get('/artists/pending', asyncHandler(getPendingArtists));
 router.put('/artists/:id/status', asyncHandler(updateArtistStatus));
+router.get('/payouts/pending', asyncHandler(getPendingPayouts));
+router.post('/bookings/:id/payout', asyncHandler(payBookingPayout));
 
 export default router;

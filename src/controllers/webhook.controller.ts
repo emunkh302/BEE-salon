@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import Stripe from 'stripe';
-import Booking, { BookingStatus, DepositStatus } from '../models/Booking.model';
+import Booking, { BalanceStatus, BookingStatus, DepositStatus } from '../models/Booking.model';
+import { applyArtistPayout } from '../services/payment.service';
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
@@ -22,45 +23,87 @@ export const stripeWebhookHandler = async (req: Request, res: Response) => {
 
     // Handle the event
     switch (event.type) {
-        case 'payment_intent.succeeded':
+        case 'payment_intent.succeeded': {
             const paymentIntent = event.data.object as Stripe.PaymentIntent;
             console.log(`✅ PaymentIntent was successful for: ${paymentIntent.id}`);
-            
-            // Mark the deposit paid only when the booking is not cancelled.
+
+            const paymentMethodId = typeof paymentIntent.payment_method === 'string'
+                ? paymentIntent.payment_method
+                : undefined;
+
+            // Deposit: mark it paid only when the booking is not cancelled.
             // This is one atomic update, so a cancel that runs at the same time is never missed.
-            const paidBooking = await Booking.findOneAndUpdate(
+            // The card is saved here so the balance can be charged off-session later.
+            const depositPaid = await Booking.findOneAndUpdate(
                 { stripePaymentIntentId: paymentIntent.id, status: { $ne: BookingStatus.CANCELLED } },
-                { $set: { depositStatus: DepositStatus.PAID } },
+                {
+                    $set: {
+                        depositStatus: DepositStatus.PAID,
+                        ...(paymentMethodId ? { paymentMethodId } : {})
+                    }
+                },
                 { new: true }
             );
 
-            if (paidBooking) {
-                // You can also emit a real-time event to the artist here if needed
-                if (req.io) {
-                    req.io.to(paidBooking.artist.toString()).emit('deposit_paid', {
-                        message: `The deposit for booking #${paidBooking._id} has been paid.`
-                    });
-                }
-            } else {
-                // No open booking for this payment. It may belong to a booking that was cancelled
-                // before the payment arrived; refund the payment instead of marking it paid.
-                const cancelledBooking = await Booking.findOne({ stripePaymentIntentId: paymentIntent.id });
-                if (cancelledBooking) {
-                    await stripe.refunds.create(
-                        { payment_intent: paymentIntent.id },
-                        { idempotencyKey: `booking-refund-${String(cancelledBooking._id)}` }
-                    );
-                    await Booking.updateOne(
-                        { _id: cancelledBooking._id },
-                        { $set: { depositStatus: DepositStatus.REFUNDED } }
-                    );
-                    console.log(`↩️ Refunded payment for cancelled booking: ${String(cancelledBooking._id)}`);
-                } else {
-                    console.warn(`Webhook received for unknown paymentIntent: ${paymentIntent.id}`);
-                }
+            if (depositPaid) {
+                req.io?.to(depositPaid.artist.toString()).emit('deposit_paid', {
+                    message: `The deposit for booking #${depositPaid._id} has been paid.`
+                });
+                break;
             }
+
+            // Balance: mark it paid, pay the artist, and complete the booking if it is still Confirmed.
+            const balancePaid = await Booking.findOneAndUpdate(
+                { balancePaymentIntentId: paymentIntent.id, status: { $ne: BookingStatus.CANCELLED } },
+                { $set: { balanceStatus: BalanceStatus.PAID } },
+                { new: true }
+            );
+
+            if (balancePaid) {
+                await applyArtistPayout(balancePaid);
+                if (balancePaid.status === BookingStatus.CONFIRMED) {
+                    balancePaid.status = BookingStatus.COMPLETED;
+                }
+                await balancePaid.save();
+
+                req.io?.to(balancePaid.client.toString()).emit('booking_status_updated', {
+                    message: `The balance for booking #${balancePaid._id} is paid.`,
+                    booking: balancePaid
+                });
+                break;
+            }
+
+            // No open booking for this payment. It may belong to a booking that was cancelled
+            // before the payment arrived; refund the payment instead of marking it paid.
+            const booking = await Booking.findOne({
+                $or: [
+                    { stripePaymentIntentId: paymentIntent.id },
+                    { balancePaymentIntentId: paymentIntent.id }
+                ]
+            });
+
+            if (!booking) {
+                console.warn(`Webhook received for unknown paymentIntent: ${paymentIntent.id}`);
+                break;
+            }
+
+            const isBalance = booking.balancePaymentIntentId === paymentIntent.id;
+            await stripe.refunds.create(
+                { payment_intent: paymentIntent.id },
+                {
+                    idempotencyKey: isBalance
+                        ? `booking-balance-refund-${String(booking._id)}`
+                        : `booking-refund-${String(booking._id)}`
+                }
+            );
+            await Booking.updateOne(
+                { _id: booking._id },
+                { $set: isBalance ? { balanceStatus: BalanceStatus.REFUNDED } : { depositStatus: DepositStatus.REFUNDED } }
+            );
+            console.log(`↩️ Refunded payment for cancelled booking: ${String(booking._id)}`);
             break;
-            
+        }
+
         // You can handle other event types here if needed
         // case 'payment_intent.payment_failed':
         //    ...

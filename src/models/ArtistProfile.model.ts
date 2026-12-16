@@ -15,6 +15,7 @@ export interface IArtistProfile extends Document {
     bio?: string;
     availability: any; // Flexible JSON for schedule (e.g., { "monday": ["9:00", "17:00"], ... })
     bookingRevision: number; // Incremented inside booking transactions to serialize them per artist
+    stripeAccountId?: string; // Stripe connected account that receives the artist payout
     createdAt: Date;
     updatedAt: Date;
 }
@@ -50,6 +51,10 @@ const ArtistProfileSchema: Schema<IArtistProfile> = new Schema({
     bookingRevision: {
         type: Number,
         default: 0,
+    },
+    stripeAccountId: {
+        type: String,
+        trim: true,
     }
 }, {
     timestamps: true

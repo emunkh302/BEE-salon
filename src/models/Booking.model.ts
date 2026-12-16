@@ -13,6 +13,20 @@ export enum DepositStatus {
     REFUNDED = 'Refunded', // Deposit has been refunded
 }
 
+// Tracks the remaining 80% of the price, charged when the artist completes the booking.
+export enum BalanceStatus {
+    PENDING = 'Pending',
+    PAID = 'Paid',
+    REFUNDED = 'Refunded',
+}
+
+// Tracks the transfer of the booking total to the artist's connected Stripe account.
+export enum PayoutStatus {
+    PENDING = 'Pending',
+    PAID = 'Paid',
+    FAILED = 'Failed',
+}
+
 interface ILocation {
     address: string; city: string; state: string; zipCode: string; lat?: number; lng?: number;
 }
@@ -29,6 +43,13 @@ export interface IBooking extends Document {
     notes?: string;
     depositStatus: DepositStatus;
     stripePaymentIntentId?: string; // To store the ID from Stripe
+    balanceAmount?: number; // totalAmount - depositAmount
+    balanceStatus: BalanceStatus;
+    balancePaymentIntentId?: string;
+    paymentMethodId?: string; // Card saved from the deposit payment, used for the balance
+    payoutStatus: PayoutStatus;
+    payoutTransferId?: string;
+    payoutError?: string; // Why the payout is still Pending or Failed
     createdAt: Date;
     updatedAt: Date;
 }
@@ -56,6 +77,29 @@ const BookingSchema: Schema<IBooking> = new Schema({
         default: DepositStatus.PENDING
     },
     stripePaymentIntentId: {
+        type: String,
+    },
+    balanceAmount: { type: Number, min: 0 },
+    balanceStatus: {
+        type: String,
+        enum: Object.values(BalanceStatus),
+        default: BalanceStatus.PENDING
+    },
+    balancePaymentIntentId: {
+        type: String,
+    },
+    paymentMethodId: {
+        type: String,
+    },
+    payoutStatus: {
+        type: String,
+        enum: Object.values(PayoutStatus),
+        default: PayoutStatus.PENDING
+    },
+    payoutTransferId: {
+        type: String,
+    },
+    payoutError: {
         type: String,
     }
 }, { timestamps: true });

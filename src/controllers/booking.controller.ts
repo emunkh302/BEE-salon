@@ -1,8 +1,9 @@
 import { Request, Response } from 'express';
-import Booking, { BookingStatus, DepositStatus, IBooking } from '../models/Booking.model';
+import Booking, { BalanceStatus, BookingStatus, DepositStatus, IBooking } from '../models/Booking.model';
 import Service, { IService } from '../models/Service.model';
 import User from '../models/User.model';
 import ArtistProfile, { ArtistStatus } from '../models/ArtistProfile.model';
+import { applyArtistPayout, balanceFor, chargeBalance, getOrCreateCustomer } from '../services/payment.service';
 import { UserRole } from '../config/roles';
 import Stripe from 'stripe';
 import mongoose from 'mongoose';
@@ -132,11 +133,17 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
 
     const totalAmount = service.price;
     const depositAmount = Math.round(totalAmount * 0.20);
+    const balanceAmount = totalAmount - depositAmount;
+
+    // The customer and the saved card let the app charge the balance later, off-session.
+    const customerId = await getOrCreateCustomer(req.user!);
 
     // Create a PaymentIntent with Stripe
     const paymentIntent = await stripe.paymentIntents.create({
         amount: depositAmount,
         currency: 'usd',
+        customer: customerId,
+        setup_future_usage: 'off_session',
         automatic_payment_methods: {
             enabled: true,
             allow_redirects: 'never',
@@ -174,6 +181,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
                 bookingTime: bookingDate,
                 depositAmount,
                 totalAmount,
+                balanceAmount,
                 notes,
                 stripePaymentIntentId: paymentIntent.id,
             }], { session });
@@ -266,6 +274,36 @@ export const updateBookingStatus = async (req: Request, res: Response): Promise<
         return;
     }
 
+    // Completing the booking charges the remaining balance with the card saved at the deposit.
+    if (status === BookingStatus.COMPLETED && booking.balanceStatus !== BalanceStatus.PAID) {
+        const balance = balanceFor(booking);
+        if (balance > 0) {
+            const charge = await chargeBalance(booking, balance);
+            if (charge.status === 'failed') {
+                res.status(402).json({ message: charge.message || 'The balance payment failed.' });
+                return;
+            }
+            if (charge.status === 'requires_action') {
+                booking.balancePaymentIntentId = charge.paymentIntentId;
+                await booking.save();
+                res.status(402).json({
+                    message: 'The balance payment needs the client to finish it.',
+                    paymentIntentClientSecret: charge.clientSecret
+                });
+                return;
+            }
+            booking.balanceStatus = BalanceStatus.PAID;
+            booking.balancePaymentIntentId = charge.paymentIntentId;
+        } else {
+            booking.balanceStatus = BalanceStatus.PAID;
+        }
+    }
+
+    // The artist is paid the booking total once the balance is in.
+    if (status === BookingStatus.COMPLETED) {
+        await applyArtistPayout(booking);
+    }
+
     booking.status = status;
     await booking.save();
 
@@ -314,7 +352,12 @@ export const cancelBooking = async (req: Request, res: Response): Promise<void> 
     // Cancel an unpaid booking with one atomic update. It does not match if the deposit was
     // paid at the same moment, or if another request cancelled the booking first.
     let cancelled = await Booking.findOneAndUpdate(
-        { _id: booking._id, status: { $in: CANCELLABLE_STATUSES }, depositStatus: { $ne: DepositStatus.PAID } },
+        {
+            _id: booking._id,
+            status: { $in: CANCELLABLE_STATUSES },
+            depositStatus: { $ne: DepositStatus.PAID },
+            balanceStatus: { $ne: BalanceStatus.PAID }
+        },
         { $set: { status: BookingStatus.CANCELLED } },
         { new: true }
     );
@@ -325,6 +368,11 @@ export const cancelBooking = async (req: Request, res: Response): Promise<void> 
         const current = await Booking.findById(booking._id);
         if (!current || !CANCELLABLE_STATUSES.includes(current.status)) {
             res.status(400).json({ message: 'This booking was already cancelled or completed.' });
+            return;
+        }
+        // A booking paid in full may already be paid out to the artist, so it cannot be cancelled.
+        if (current.balanceStatus === BalanceStatus.PAID) {
+            res.status(400).json({ message: 'This booking is paid in full and cannot be cancelled.' });
             return;
         }
         if (!current.stripePaymentIntentId) {
@@ -363,5 +411,88 @@ export const cancelBooking = async (req: Request, res: Response): Promise<void> 
     res.status(200).json({
         message: 'Booking cancelled successfully.',
         data: cancelled
+    });
+};
+
+// @desc    Create or reuse a PaymentIntent for the remaining balance (client only)
+// @route   POST /api/bookings/:id/pay-balance
+// @access  Private/Client
+export const payBalance = async (req: Request, res: Response): Promise<void> => {
+    const bookingId = req.params.id;
+
+    if (!mongoose.isValidObjectId(bookingId)) {
+        res.status(400).json({ message: 'Invalid booking ID.' });
+        return;
+    }
+
+    const booking = await Booking.findById(bookingId);
+    if (!booking) {
+        res.status(404).json({ message: 'Booking not found.' });
+        return;
+    }
+    if (booking.client.toString() !== String(req.user!._id)) {
+        res.status(403).json({ message: 'You are not authorized to pay this booking.' });
+        return;
+    }
+    if (booking.depositStatus !== DepositStatus.PAID) {
+        res.status(400).json({ message: 'The deposit must be paid first.' });
+        return;
+    }
+    if (booking.balanceStatus === BalanceStatus.PAID) {
+        res.status(400).json({ message: 'The balance is already paid.' });
+        return;
+    }
+    if (booking.status !== BookingStatus.CONFIRMED) {
+        res.status(400).json({ message: 'The booking must be confirmed before the balance is paid.' });
+        return;
+    }
+
+    const balance = balanceFor(booking);
+    if (balance <= 0) {
+        booking.balanceStatus = BalanceStatus.PAID;
+        await booking.save();
+        res.status(200).json({ message: 'No balance is due for this booking.', data: booking });
+        return;
+    }
+
+    // Reuse an open balance PaymentIntent so a retry does not create a second one.
+    if (booking.balancePaymentIntentId) {
+        const existing = await stripe.paymentIntents.retrieve(booking.balancePaymentIntentId);
+        if (existing.status === 'succeeded') {
+            booking.balanceStatus = BalanceStatus.PAID;
+            await applyArtistPayout(booking);
+            booking.status = BookingStatus.COMPLETED;
+            await booking.save();
+            res.status(200).json({ message: 'The balance is already paid.', data: booking });
+            return;
+        }
+        if (['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(existing.status)) {
+            res.status(200).json({
+                message: 'Finish the balance payment.',
+                paymentIntentClientSecret: existing.client_secret
+            });
+            return;
+        }
+    }
+
+    const paymentIntent = await stripe.paymentIntents.create({
+        amount: balance,
+        currency: 'usd',
+        automatic_payment_methods: {
+            enabled: true,
+            allow_redirects: 'never',
+        },
+        metadata: {
+            bookingId: String(booking._id),
+            kind: 'balance',
+        },
+    });
+
+    booking.balancePaymentIntentId = paymentIntent.id;
+    await booking.save();
+
+    res.status(200).json({
+        message: 'Pay the balance to complete the booking.',
+        paymentIntentClientSecret: paymentIntent.client_secret
     });
 };
