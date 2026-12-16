@@ -22,6 +22,9 @@ const httpServer = createServer(app);
 const io = new Server(httpServer, { cors: { origin: "*", methods: ["GET", "POST"] } });
 const port: number = parseInt(process.env.PORT as string, 10) || 8888;
 
+// Exported so tests can close the server and socket connections when they finish.
+export { httpServer, io };
+
 // Attach the Socket.IO server to each request.
 // This must come before the webhook route so req.io is set there too.
 app.use((req: Request, res: Response, next: NextFunction) => {
