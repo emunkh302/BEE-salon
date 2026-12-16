@@ -623,6 +623,7 @@ describe('Backend API', () => {
             assert.equal(created.status, 201, JSON.stringify(created.data));
             const booking = created.data.booking;
             assert.equal(booking.balanceAmount, 4000);
+            assert.equal(booking.platformFee, 1000);
 
             const depositPi = await stripe.paymentIntents.retrieve(booking.stripePaymentIntentId);
             assert.match(String(depositPi.customer), /^cus_/);
@@ -647,7 +648,7 @@ describe('Backend API', () => {
 
             const transfer = fake.stats.transfers.find((t) => t.metadata && t.metadata.bookingId === booking._id);
             assert.ok(transfer, 'no transfer was sent to the artist');
-            assert.equal(transfer.amount, 5000);
+            assert.equal(transfer.amount, 4000);
             assert.equal(transfer.destination, artistAAccountId);
 
             const cancelPaid = await request('PUT', `/api/bookings/${booking._id}/cancel`, clientToken);
@@ -659,6 +660,33 @@ describe('Backend API', () => {
             const cancelPaidConfirmed = await request('PUT', `/api/bookings/${booking._id}/cancel`, clientToken);
             assert.equal(cancelPaidConfirmed.status, 400);
             assert.match(cancelPaidConfirmed.data.message, /paid in full/i);
+        });
+
+        it('uses PLATFORM_COMMISSION_PERCENT for the stored fee and the artist transfer', async () => {
+            const previous = process.env.PLATFORM_COMMISSION_PERCENT;
+            process.env.PLATFORM_COMMISSION_PERCENT = '10';
+            try {
+                const created = await request('POST', '/api/bookings', clientToken, bookingBody({ bookingTime: bookingSlot(400) }));
+                assert.equal(created.status, 201, JSON.stringify(created.data));
+                const booking = created.data.booking;
+                assert.equal(booking.platformFee, 500);
+
+                const pi = await payCard(booking.stripePaymentIntentId);
+                assert.equal((await sendWebhook(pi)).status, 200);
+                const confirmed = await request('PUT', `/api/bookings/${booking._id}/status`, artistAToken, { status: 'Confirmed' });
+                assert.equal(confirmed.status, 200, JSON.stringify(confirmed.data));
+
+                const completed = await request('PUT', `/api/bookings/${booking._id}/status`, artistAToken, { status: 'Completed' });
+                assert.equal(completed.status, 200, JSON.stringify(completed.data));
+                assert.equal(completed.data.data.platformFee, 500);
+
+                const transfer = fake.stats.transfers.find((t) => t.metadata && t.metadata.bookingId === booking._id);
+                assert.ok(transfer, 'no transfer was sent to the artist');
+                assert.equal(transfer.amount, 4500);
+            } finally {
+                if (previous === undefined) delete process.env.PLATFORM_COMMISSION_PERCENT;
+                else process.env.PLATFORM_COMMISSION_PERCENT = previous;
+            }
         });
 
         it('keeps the booking Confirmed when the off-session charge fails, then the client pays the balance', async () => {
@@ -730,7 +758,7 @@ describe('Backend API', () => {
             const transfer = fake.stats.transfers.find((t) => t.metadata && t.metadata.bookingId === booking._id);
             assert.ok(transfer, 'no transfer was sent to the artist');
             assert.equal(transfer.destination, profileB.stripeAccountId);
-            assert.equal(transfer.amount, 5000);
+            assert.equal(transfer.amount, 4000);
         });
     });
 

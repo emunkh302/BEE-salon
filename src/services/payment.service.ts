@@ -105,10 +105,32 @@ export const createAccountLink = async (
 export const retrieveConnectAccount = async (accountId: string): Promise<Stripe.Account> =>
     stripe.accounts.retrieve(accountId);
 
-// Sends the booking total to the artist's connected Stripe account.
+// The platform keeps a share of each booking. Set PLATFORM_COMMISSION_PERCENT to change it.
+const DEFAULT_COMMISSION_PERCENT = 20;
+
+const commissionPercent = (): number => {
+    const value = Number(process.env.PLATFORM_COMMISSION_PERCENT);
+    return Number.isFinite(value) && value >= 0 && value <= 100 ? value : DEFAULT_COMMISSION_PERCENT;
+};
+
+export const commissionFor = (totalAmount: number): number =>
+    Math.round(totalAmount * (commissionPercent() / 100));
+
+// Sends the booking total minus the platform commission to the artist's connected account.
 // The caller saves the booking.
 export const applyArtistPayout = async (booking: IBooking): Promise<void> => {
     if (booking.payoutStatus === PayoutStatus.PAID) return;
+
+    // Lock the fee on the booking so a later rate change does not move the money.
+    const platformFee = booking.platformFee ?? commissionFor(booking.totalAmount);
+    booking.platformFee = platformFee;
+    const payoutAmount = booking.totalAmount - platformFee;
+
+    if (payoutAmount <= 0) {
+        booking.payoutStatus = PayoutStatus.FAILED;
+        booking.payoutError = 'The platform commission leaves no amount to pay the artist.';
+        return;
+    }
 
     const artistProfile = await ArtistProfile.findOne({ user: booking.artist });
     if (!artistProfile?.stripeAccountId) {
@@ -127,7 +149,7 @@ export const applyArtistPayout = async (booking: IBooking): Promise<void> => {
         }
 
         const transfer = await stripe.transfers.create({
-            amount: booking.totalAmount,
+            amount: payoutAmount,
             currency: 'usd',
             destination: artistProfile.stripeAccountId,
             transfer_group: `booking_${String(booking._id)}`,

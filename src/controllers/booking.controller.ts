@@ -3,7 +3,7 @@ import Booking, { BalanceStatus, BookingStatus, DepositStatus, IBooking } from '
 import Service, { IService } from '../models/Service.model';
 import User from '../models/User.model';
 import ArtistProfile, { ArtistStatus } from '../models/ArtistProfile.model';
-import { applyArtistPayout, balanceFor, chargeBalance, getOrCreateCustomer } from '../services/payment.service';
+import { applyArtistPayout, balanceFor, chargeBalance, commissionFor, getOrCreateCustomer } from '../services/payment.service';
 import { UserRole } from '../config/roles';
 import Stripe from 'stripe';
 import mongoose from 'mongoose';
@@ -134,6 +134,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     const totalAmount = service.price;
     const depositAmount = Math.round(totalAmount * 0.20);
     const balanceAmount = totalAmount - depositAmount;
+    const platformFee = commissionFor(totalAmount);
 
     // The customer and the saved card let the app charge the balance later, off-session.
     const customerId = await getOrCreateCustomer(req.user!);
@@ -182,6 +183,7 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
                 depositAmount,
                 totalAmount,
                 balanceAmount,
+                platformFee,
                 notes,
                 stripePaymentIntentId: paymentIntent.id,
             }], { session });

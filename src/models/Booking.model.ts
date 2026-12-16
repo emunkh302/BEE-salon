@@ -44,6 +44,7 @@ export interface IBooking extends Document {
     depositStatus: DepositStatus;
     stripePaymentIntentId?: string; // To store the ID from Stripe
     balanceAmount?: number; // totalAmount - depositAmount
+    platformFee?: number; // The platform's share of totalAmount
     balanceStatus: BalanceStatus;
     balancePaymentIntentId?: string;
     paymentMethodId?: string; // Card saved from the deposit payment, used for the balance
@@ -80,6 +81,7 @@ const BookingSchema: Schema<IBooking> = new Schema({
         type: String,
     },
     balanceAmount: { type: Number, min: 0 },
+    platformFee: { type: Number, min: 0 },
     balanceStatus: {
         type: String,
         enum: Object.values(BalanceStatus),
