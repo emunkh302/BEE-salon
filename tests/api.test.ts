@@ -65,8 +65,14 @@ async function startReplSet(): Promise<MongoMemoryReplSet> {
     throw lastError;
 }
 
-async function request(method: string, urlPath: string, token: string | null, body?: unknown) {
-    const headers: Record<string, string> = {};
+async function request(
+    method: string,
+    urlPath: string,
+    token: string | null,
+    body?: unknown,
+    extraHeaders: Record<string, string> = {}
+) {
+    const headers: Record<string, string> = { ...extraHeaders };
     if (body !== undefined) headers['content-type'] = 'application/json';
     if (token) headers.authorization = `Bearer ${token}`;
     const res = await fetch(BASE + urlPath, {
@@ -774,6 +780,47 @@ describe('Backend API', () => {
             assert.ok(transfer, 'no transfer was sent to the artist');
             assert.equal(transfer.destination, profileB.stripeAccountId);
             assert.equal(transfer.amount, 4000);
+        });
+    });
+
+    describe('booking idempotency', () => {
+        it('returns the same booking when a client retries with the same Idempotency-Key', async () => {
+            const key = 'retry-' + randomBytes(4).toString('hex');
+            const before = fake.stats.paymentIntentsCreated;
+
+            const first = await request('POST', '/api/bookings', clientToken, bookingBody({ bookingTime: bookingSlot(460) }), {
+                'Idempotency-Key': key,
+            });
+            assert.equal(first.status, 201, JSON.stringify(first.data));
+
+            const retry = await request('POST', '/api/bookings', clientToken, bookingBody({ bookingTime: bookingSlot(460) }), {
+                'Idempotency-Key': key,
+            });
+            assert.equal(retry.status, 200, JSON.stringify(retry.data));
+            assert.equal(retry.data.booking._id, first.data.booking._id);
+            assert.equal(retry.data.paymentIntentClientSecret, first.data.paymentIntentClientSecret);
+            assert.equal(fake.stats.paymentIntentsCreated - before, 1, 'a retry must not create a second deposit payment');
+            assert.equal(await Booking.countDocuments({ client: client1._id, idempotencyKey: key }), 1);
+        });
+
+        it('creates one booking and one deposit payment when two requests with the same key arrive together', async () => {
+            const key = 'race-' + randomBytes(4).toString('hex');
+            const beforeCreated = fake.stats.paymentIntentsCreated;
+            const beforeCancels = fake.stats.cancels;
+
+            const [a, b] = await Promise.all([
+                request('POST', '/api/bookings', clientToken, bookingBody({ bookingTime: bookingSlot(480) }), { 'Idempotency-Key': key }),
+                request('POST', '/api/bookings', clientToken, bookingBody({ bookingTime: bookingSlot(480) }), { 'Idempotency-Key': key }),
+            ]);
+
+            assert.deepEqual([a.status, b.status].sort((x, y) => x - y), [200, 201], JSON.stringify([a.data, b.data]));
+            assert.equal(a.data.booking._id, b.data.booking._id);
+            assert.equal(a.data.paymentIntentClientSecret, b.data.paymentIntentClientSecret);
+            assert.equal(await Booking.countDocuments({ client: client1._id, idempotencyKey: key }), 1);
+
+            const created = fake.stats.paymentIntentsCreated - beforeCreated;
+            const cancelled = fake.stats.cancels - beforeCancels;
+            assert.equal(created - cancelled, 1, 'exactly one deposit payment must stay open');
         });
     });
 

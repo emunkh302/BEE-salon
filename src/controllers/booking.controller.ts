@@ -66,9 +66,33 @@ const hasOverlappingBooking = async (
     return conflicts.length > 0;
 };
 
+// Returns the booking that a retried request already created, with its deposit client secret.
+const respondWithExistingBooking = async (res: Response, booking: IBooking): Promise<void> => {
+    const paymentIntent = booking.stripePaymentIntentId
+        ? await stripe.paymentIntents.retrieve(booking.stripePaymentIntentId)
+        : undefined;
+    res.status(200).json({
+        message: 'This booking request was already created.',
+        booking,
+        paymentIntentClientSecret: paymentIntent?.client_secret ?? undefined
+    });
+};
+
 export const createBooking = async (req: Request, res: Response): Promise<void> => {
     const { artistId, serviceId, location, bookingTime, notes } = req.body;
     const clientId = req.user!._id;
+
+    const headerKey = req.headers['idempotency-key'];
+    const idempotencyKey = (Array.isArray(headerKey) ? headerKey[0] : headerKey)?.trim() || undefined;
+
+    // A retry with the same key returns the original booking and does not create a new payment.
+    if (idempotencyKey) {
+        const existing = await Booking.findOne({ client: clientId, idempotencyKey });
+        if (existing) {
+            await respondWithExistingBooking(res, existing);
+            return;
+        }
+    }
 
     if (!artistId || !serviceId || !location || !bookingTime) {
         res.status(400).json({ message: 'Artist, service, location, and booking time are required.' });
@@ -185,16 +209,28 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
                 balanceAmount,
                 platformFee,
                 notes,
+                idempotencyKey,
                 stripePaymentIntentId: paymentIntent.id,
             }], { session });
             return created[0];
         });
-    } catch (error) {
-        if (error instanceof BookingSlotTakenError) {
-            // The slot was taken while the payment was being created. Cancel the unused payment.
+    } catch (error: any) {
+        if (error instanceof BookingSlotTakenError || error?.code === 11000) {
+            // The slot was taken or a simultaneous retry won. Cancel the unused payment.
             await stripe.paymentIntents.cancel(paymentIntent.id).catch(() => undefined);
-            res.status(409).json({ message: 'The artist is already booked at that time.' });
-            return;
+
+            // A retry with the same key must return the booking that won, even if the slot is now taken.
+            if (idempotencyKey) {
+                const existing = await Booking.findOne({ client: clientId, idempotencyKey });
+                if (existing) {
+                    await respondWithExistingBooking(res, existing);
+                    return;
+                }
+            }
+            if (error instanceof BookingSlotTakenError) {
+                res.status(409).json({ message: 'The artist is already booked at that time.' });
+                return;
+            }
         }
         throw error;
     } finally {

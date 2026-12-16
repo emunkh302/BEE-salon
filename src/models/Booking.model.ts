@@ -41,6 +41,7 @@ export interface IBooking extends Document {
     depositAmount: number;
     totalAmount: number;
     notes?: string;
+    idempotencyKey?: string; // Client key that makes a booking retry return the same booking
     depositStatus: DepositStatus;
     stripePaymentIntentId?: string; // To store the ID from Stripe
     balanceAmount?: number; // totalAmount - depositAmount
@@ -72,6 +73,7 @@ const BookingSchema: Schema<IBooking> = new Schema({
     depositAmount: { type: Number, required: true, min: 0 },
     totalAmount: { type: Number, required: true, min: 0 },
     notes: { type: String, trim: true },
+    idempotencyKey: { type: String, trim: true },
     depositStatus: {
         type: String,
         enum: Object.values(DepositStatus),
@@ -108,6 +110,11 @@ const BookingSchema: Schema<IBooking> = new Schema({
 
 BookingSchema.index({ artist: 1, bookingTime: -1 });
 BookingSchema.index({ client: 1, bookingTime: -1 });
+// One booking per client and idempotency key. Bookings without a key are not indexed.
+BookingSchema.index(
+    { client: 1, idempotencyKey: 1 },
+    { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
+);
 
 const Booking = mongoose.model<IBooking>('Booking', BookingSchema);
 export default Booking;
