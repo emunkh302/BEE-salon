@@ -109,7 +109,9 @@ export const retrieveConnectAccount = async (accountId: string): Promise<Stripe.
 const DEFAULT_COMMISSION_PERCENT = 20;
 
 const commissionPercent = (): number => {
-    const value = Number(process.env.PLATFORM_COMMISSION_PERCENT);
+    const raw = process.env.PLATFORM_COMMISSION_PERCENT?.trim();
+    if (!raw) return DEFAULT_COMMISSION_PERCENT;
+    const value = Number(raw);
     return Number.isFinite(value) && value >= 0 && value <= 100 ? value : DEFAULT_COMMISSION_PERCENT;
 };
 

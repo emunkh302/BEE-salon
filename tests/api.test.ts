@@ -689,6 +689,21 @@ describe('Backend API', () => {
             }
         });
 
+        it('uses the default commission when PLATFORM_COMMISSION_PERCENT is empty or blank', async () => {
+            const previous = process.env.PLATFORM_COMMISSION_PERCENT;
+            try {
+                for (const [index, value] of ['', '   '].entries()) {
+                    process.env.PLATFORM_COMMISSION_PERCENT = value;
+                    const created = await request('POST', '/api/bookings', clientToken, bookingBody({ bookingTime: bookingSlot(420 + index * 20) }));
+                    assert.equal(created.status, 201, JSON.stringify(created.data));
+                    assert.equal(created.data.booking.platformFee, 1000);
+                }
+            } finally {
+                if (previous === undefined) delete process.env.PLATFORM_COMMISSION_PERCENT;
+                else process.env.PLATFORM_COMMISSION_PERCENT = previous;
+            }
+        });
+
         it('keeps the booking Confirmed when the off-session charge fails, then the client pays the balance', async () => {
             const created = await request('POST', '/api/bookings', clientToken, bookingBody({ bookingTime: bookingSlot(340) }));
             assert.equal(created.status, 201, JSON.stringify(created.data));
