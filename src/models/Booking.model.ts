@@ -13,6 +13,20 @@ export enum DepositStatus {
     REFUNDED = 'Refunded', // Deposit has been refunded
 }
 
+// Tracks the remaining 80% of the price, charged when the artist completes the booking.
+export enum BalanceStatus {
+    PENDING = 'Pending',
+    PAID = 'Paid',
+    REFUNDED = 'Refunded',
+}
+
+// Tracks the transfer of the booking total to the artist's connected Stripe account.
+export enum PayoutStatus {
+    PENDING = 'Pending',
+    PAID = 'Paid',
+    FAILED = 'Failed',
+}
+
 interface ILocation {
     address: string; city: string; state: string; zipCode: string; lat?: number; lng?: number;
 }
@@ -27,8 +41,17 @@ export interface IBooking extends Document {
     depositAmount: number;
     totalAmount: number;
     notes?: string;
+    idempotencyKey?: string; // Client key that makes a booking retry return the same booking
     depositStatus: DepositStatus;
     stripePaymentIntentId?: string; // To store the ID from Stripe
+    balanceAmount?: number; // totalAmount - depositAmount
+    platformFee?: number; // The platform's share of totalAmount
+    balanceStatus: BalanceStatus;
+    balancePaymentIntentId?: string;
+    paymentMethodId?: string; // Card saved from the deposit payment, used for the balance
+    payoutStatus: PayoutStatus;
+    payoutTransferId?: string;
+    payoutError?: string; // Why the payout is still Pending or Failed
     createdAt: Date;
     updatedAt: Date;
 }
@@ -50,6 +73,7 @@ const BookingSchema: Schema<IBooking> = new Schema({
     depositAmount: { type: Number, required: true, min: 0 },
     totalAmount: { type: Number, required: true, min: 0 },
     notes: { type: String, trim: true },
+    idempotencyKey: { type: String, trim: true },
     depositStatus: {
         type: String,
         enum: Object.values(DepositStatus),
@@ -57,11 +81,40 @@ const BookingSchema: Schema<IBooking> = new Schema({
     },
     stripePaymentIntentId: {
         type: String,
+    },
+    balanceAmount: { type: Number, min: 0 },
+    platformFee: { type: Number, min: 0 },
+    balanceStatus: {
+        type: String,
+        enum: Object.values(BalanceStatus),
+        default: BalanceStatus.PENDING
+    },
+    balancePaymentIntentId: {
+        type: String,
+    },
+    paymentMethodId: {
+        type: String,
+    },
+    payoutStatus: {
+        type: String,
+        enum: Object.values(PayoutStatus),
+        default: PayoutStatus.PENDING
+    },
+    payoutTransferId: {
+        type: String,
+    },
+    payoutError: {
+        type: String,
     }
 }, { timestamps: true });
 
 BookingSchema.index({ artist: 1, bookingTime: -1 });
 BookingSchema.index({ client: 1, bookingTime: -1 });
+// One booking per client and idempotency key. Bookings without a key are not indexed.
+BookingSchema.index(
+    { client: 1, idempotencyKey: 1 },
+    { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
+);
 
 const Booking = mongoose.model<IBooking>('Booking', BookingSchema);
 export default Booking;

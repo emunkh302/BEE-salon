@@ -12,6 +12,7 @@ export interface IUser extends Document {
     userName: string;
     phoneNumber: string;
     profileImage?: string;
+    stripeCustomerId?: string; // Stripe customer that holds the saved card
     isActive: boolean;
     createdAt: Date;
     updatedAt: Date;
@@ -28,6 +29,7 @@ const UserSchema: Schema<IUser> = new Schema(
         userName: { type: String, required: true, unique: true, trim: true, lowercase: true },
         phoneNumber: { type: String, required: true, trim: true },
         profileImage: { type: String, default: 'https://placehold.co/400x400/000000/FFFFFF?text=User' },
+        stripeCustomerId: { type: String },
         isActive: { type: Boolean, default: true },
     },
     { timestamps: true }

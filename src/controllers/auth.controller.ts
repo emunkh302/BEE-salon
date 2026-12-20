@@ -3,6 +3,9 @@ import { AuthService, IRegisterClientData, IRegisterArtistData, ILoginData } fro
 
 const authService = new AuthService();
 
+// One neutral message so a failed registration does not reveal if an email or userName exists.
+const REGISTRATION_CONFLICT_MESSAGE = 'Could not create the account with these details. Please check them and try again.';
+
 // --- Controller for Client Registration ---
 export const registerClient = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
@@ -34,7 +37,7 @@ export const registerClient = async (req: Request, res: Response, next: NextFunc
 
     } catch (error: any) {
         if (error.name === 'MongoServerError' && error.code === 11000) {
-            res.status(409).json({ message: 'An account with this email already exists.' });
+            res.status(409).json({ message: REGISTRATION_CONFLICT_MESSAGE });
             return;
         }
         next(error);
@@ -73,9 +76,8 @@ export const registerArtist = async (req: Request, res: Response, next: NextFunc
         res.status(201).json({ message: 'Artist registration submitted successfully. Awaiting admin approval.', user: newArtist });
 
     } catch (error: any) {
-        const field = Object.keys(error.keyValue || {})[0];
         if (error.name === 'MongoServerError' && error.code === 11000) {
-            res.status(409).json({ message: `An account with this ${field} already exists.` });
+            res.status(409).json({ message: REGISTRATION_CONFLICT_MESSAGE });
             return;
         }
         next(error);
